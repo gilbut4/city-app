@@ -2,967 +2,495 @@
 import streamlit as st
 import pandas as pd
 import requests
-import pydeck as pdk
-import xml.etree.ElementTree as ET
-import time
-import math
-from datetime import datetime
-from io import StringIO
+import plotly.express as px
+import plotly.graph_objects as go
+from io import BytesIO
 
-# ==========================================
+# --------------------------------------------------
 # 기본 설정
-# ==========================================
-
+# --------------------------------------------------
 st.set_page_config(
-    page_title="서울 실시간 도시 혼잡도",
-    page_icon="🏙️",
+    page_title="서울 장소별 시각 혼잡도 기록",
+    page_icon="🕒",
     layout="wide"
 )
 
 CSV_URL = (
-    "https://raw.githubusercontent.com/"
-    "greatsong/modudata/main/data/seoul_area_all.csv"
+    "https://raw.githubusercontent.com/greatsong/modudata/"
+    "main/data/seoul_congestion_log.csv"
 )
 
-API_BASE = "http://openapi.seoul.go.kr:8088"
-
-REQUEST_INTERVAL = 0.2
-
-st.title("🏙️ 서울 실시간 도시 혼잡도")
-st.caption("서울시 실시간 도시데이터 API 기반 121개 주요 장소 모니터링")
-
-# ==========================================
-# 혼잡도 색상
-# ==========================================
-
-CONGESTION_COLORS = {
-    "여유": [34, 197, 94, 210],
-    "보통": [234, 179, 8, 210],
-    "약간 붐빔": [249, 115, 22, 220],
-    "붐빔": [220, 38, 38, 230],
-}
-
-UNKNOWN_COLOR = [130, 130, 130, 180]
+REQUIRED_COLUMNS = [
+    "시각", "코드", "지역명", "혼잡도",
+    "인구min", "인구max", "위도", "경도"
+]
 
 
-# ==========================================
-# CSV 컬럼 자동 인식
-# ==========================================
-
-def find_column(df, candidates):
-    for col in df.columns:
-        normalized = str(col).strip().upper()
-
-        for candidate in candidates:
-            if normalized == candidate.upper():
-                return col
-
-    return None
-
-
-@st.cache_data(ttl=3600)
-def load_area_list():
-
-    response = requests.get(
-        CSV_URL,
-        timeout=20
-    )
-
+# --------------------------------------------------
+# CSV 불러오기
+# --------------------------------------------------
+@st.cache_data(ttl=300)
+def load_data():
+    response = requests.get(CSV_URL, timeout=30)
     response.raise_for_status()
 
-    content = response.content
+    if not response.content:
+        raise ValueError("CSV 파일의 내용이 비어 있습니다.")
 
-    try:
-        df = pd.read_csv(
-            StringIO(content.decode("utf-8-sig"))
-        )
-    except UnicodeDecodeError:
-        df = pd.read_csv(
-            StringIO(content.decode("cp949"))
-        )
+    df = pd.read_csv(
+        BytesIO(response.content),
+        encoding="utf-8-sig",
+        dtype={"코드": "string"}
+    )
 
-    df.columns = [
-        str(c).strip() for c in df.columns
+    if df.empty:
+        raise ValueError("CSV 파일에 데이터 행이 없습니다.")
+
+    missing_columns = [
+        col for col in REQUIRED_COLUMNS
+        if col not in df.columns
     ]
 
-    code_col = find_column(
-        df,
-        ["AREA_CD", "CODE", "AREA_CODE", "장소코드", "코드"]
-    )
-
-    name_col = find_column(
-        df,
-        ["AREA_NM", "NAME", "AREA_NAME", "지역명", "장소명"]
-    )
-
-    category_col = find_column(
-        df,
-        ["CATEGORY", "AREA_TYPE", "TYPE", "분류", "장소분류"]
-    )
-
-    lat_col = find_column(
-        df,
-        ["LAT", "LATITUDE", "위도"]
-    )
-
-    lon_col = find_column(
-        df,
-        ["LNG", "LON", "LONGITUDE", "경도"]
-    )
-
-    missing = []
-
-    for label, col in [
-        ("장소 코드", code_col),
-        ("지역명", name_col),
-        ("분류", category_col),
-        ("위도", lat_col),
-        ("경도", lon_col),
-    ]:
-        if col is None:
-            missing.append(label)
-
-    if missing:
+    if missing_columns:
         raise ValueError(
-            "CSV에서 다음 열을 찾을 수 없습니다: "
-            + ", ".join(missing)
-            + "\n실제 CSV 열 이름: "
-            + ", ".join(df.columns.astype(str))
+            "필수 열이 없습니다: " + ", ".join(missing_columns)
         )
 
-    df = df.rename(
-        columns={
-            code_col: "AREA_CD",
-            name_col: "AREA_NM",
-            category_col: "CATEGORY",
-            lat_col: "LAT",
-            lon_col: "LON",
-        }
+    # 원본값을 보관해 자료형 변환 실패 건수 계산
+    raw_time = df["시각"].copy()
+    raw_min = df["인구min"].copy()
+    raw_max = df["인구max"].copy()
+
+    # 시각을 날짜·시간 자료형으로 변환
+    df["시각"] = pd.to_datetime(
+        df["시각"],
+        errors="coerce"
     )
 
-    df["AREA_CD"] = df["AREA_CD"].astype(str).str.strip()
-    df["AREA_NM"] = df["AREA_NM"].astype(str).str.strip()
-    df["CATEGORY"] = df["CATEGORY"].astype(str).str.strip()
-
-    df["LAT"] = pd.to_numeric(
-        df["LAT"], errors="coerce"
+    # 인구 데이터를 숫자형으로 변환
+    df["인구min"] = pd.to_numeric(
+        df["인구min"],
+        errors="coerce"
     )
 
-    df["LON"] = pd.to_numeric(
-        df["LON"], errors="coerce"
+    df["인구max"] = pd.to_numeric(
+        df["인구max"],
+        errors="coerce"
     )
 
-    df = df.dropna(
-        subset=["AREA_CD", "LAT", "LON"]
+    # 위도·경도도 숫자형으로 변환
+    df["위도"] = pd.to_numeric(
+        df["위도"],
+        errors="coerce"
     )
 
-    df = df[
-        (df["AREA_CD"] != "")
-        & (df["AREA_CD"].str.lower() != "nan")
-        & (df["LAT"].between(33, 39))
-        & (df["LON"].between(124, 132))
-    ]
-
-    return df.reset_index(drop=True)
-
-
-# ==========================================
-# XML 데이터 추출
-# ==========================================
-
-def get_text(element, tag):
-
-    if element is None:
-        return None
-
-    found = element.find(tag)
-
-    if found is None or found.text is None:
-        return None
-
-    value = found.text.strip()
-
-    return value if value else None
-
-
-def parse_api_response(xml_text):
-
-    try:
-        root = ET.fromstring(xml_text)
-
-        result_code = get_text(
-            root.find("RESULT"),
-            "RESULT.CODE"
-        )
-
-        if result_code != "INFO-000":
-            return None
-
-        citydata = root.find("CITYDATA")
-
-        if citydata is None:
-            return None
-
-        live_container = citydata.find(
-            "LIVE_PPLTN_STTS"
-        )
-
-        if live_container is None:
-            return None
-
-        live = None
-
-        for element in live_container.iter(
-            "LIVE_PPLTN_STTS"
-        ):
-            if get_text(element, "AREA_CONGEST_LVL") is not None:
-                live = element
-                break
-
-        if live is None:
-            return None
-
-        return {
-            "API_AREA_NM": get_text(
-                citydata, "AREA_NM"
-            ),
-
-            "AREA_CONGEST_LVL": get_text(
-                live, "AREA_CONGEST_LVL"
-            ),
-
-            "AREA_PPLTN_MIN": get_text(
-                live, "AREA_PPLTN_MIN"
-            ),
-
-            "AREA_PPLTN_MAX": get_text(
-                live, "AREA_PPLTN_MAX"
-            ),
-
-            "NON_RESNT_PPLTN_RATE": get_text(
-                live, "NON_RESNT_PPLTN_RATE"
-            ),
-
-            "PPLTN_TIME": get_text(
-                live, "PPLTN_TIME"
-            ),
-        }
-
-    except ET.ParseError:
-        return None
-
-    except Exception:
-        return None
-
-
-# ==========================================
-# 서울시 API 조회
-# ==========================================
-
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_all_data(api_key):
-
-    areas = load_area_list()
-
-    results = []
-    failures = []
-
-    total = len(areas)
-
-    progress = st.progress(0)
-
-    status = st.empty()
-
-    for index, area in areas.iterrows():
-
-        code = str(area["AREA_CD"]).strip()
-
-        url = (
-            f"{API_BASE}/{api_key}"
-            f"/xml/citydata/1/5/{code}"
-        )
-
-        success = False
-
-        try:
-
-            response = requests.get(
-                url,
-                timeout=15
-            )
-
-            if response.status_code == 200:
-
-                data = parse_api_response(
-                    response.text
-                )
-
-                if data is not None:
-
-                    # 인구 데이터가 없는 경우 실패로 처리
-                    if (
-                        data["AREA_PPLTN_MIN"] is not None
-                        and data["AREA_PPLTN_MAX"] is not None
-                    ):
-
-                        data["AREA_PPLTN_MIN"] = pd.to_numeric(
-                            data["AREA_PPLTN_MIN"],
-                            errors="coerce"
-                        )
-
-                        data["AREA_PPLTN_MAX"] = pd.to_numeric(
-                            data["AREA_PPLTN_MAX"],
-                            errors="coerce"
-                        )
-
-                        data["NON_RESNT_PPLTN_RATE"] = pd.to_numeric(
-                            data["NON_RESNT_PPLTN_RATE"],
-                            errors="coerce"
-                        )
-
-                        if (
-                            pd.notna(data["AREA_PPLTN_MIN"])
-                            and pd.notna(data["AREA_PPLTN_MAX"])
-                        ):
-
-                            record = {
-                                "AREA_CD": code,
-                                "AREA_NM": area["AREA_NM"],
-                                "CATEGORY": area["CATEGORY"],
-                                "LAT": area["LAT"],
-                                "LON": area["LON"],
-                                "AREA_CONGEST_LVL":
-                                    data["AREA_CONGEST_LVL"],
-                                "AREA_PPLTN_MIN":
-                                    data["AREA_PPLTN_MIN"],
-                                "AREA_PPLTN_MAX":
-                                    data["AREA_PPLTN_MAX"],
-                                "NON_RESNT_PPLTN_RATE":
-                                    data["NON_RESNT_PPLTN_RATE"],
-                                "PPLTN_TIME":
-                                    data["PPLTN_TIME"],
-                            }
-
-                            results.append(record)
-                            success = True
-
-        except requests.RequestException:
-            # 예외 메시지에는 인증키가 포함된 URL이
-            # 들어갈 수 있으므로 화면이나 로그에 출력하지 않음
-            pass
-
-        except Exception:
-            pass
-
-        if not success:
-            failures.append({
-                "AREA_CD": code,
-                "AREA_NM": area["AREA_NM"],
-                "CATEGORY": area["CATEGORY"],
-            })
-
-        progress.progress(
-            (index + 1) / total
-        )
-
-        status.text(
-            f"조회 중: {index + 1}/{total} "
-            f"({area['AREA_NM']})"
-        )
-
-        # 요청 사이 간격
-        if index < total - 1:
-            time.sleep(REQUEST_INTERVAL)
-
-    progress.empty()
-    status.empty()
-
-    result_df = pd.DataFrame(results)
-    failure_df = pd.DataFrame(failures)
-
-    loaded_at = datetime.now().strftime(
-        "%Y-%m-%d %H:%M:%S"
+    df["경도"] = pd.to_numeric(
+        df["경도"],
+        errors="coerce"
     )
 
-    return result_df, failure_df, loaded_at, total
+    # 실제 값이 있었지만 변환에 실패한 건수
+    def conversion_failure_count(original, converted):
+        original_text = original.astype("string").str.strip()
+
+        has_value = (
+            original.notna()
+            & original_text.ne("")
+        )
+
+        return int((has_value & converted.isna()).sum())
+
+    conversion_errors = {
+        "시각": conversion_failure_count(
+            raw_time, df["시각"]
+        ),
+        "인구min": conversion_failure_count(
+            raw_min, df["인구min"]
+        ),
+        "인구max": conversion_failure_count(
+            raw_max, df["인구max"]
+        )
+    }
+
+    return df, conversion_errors
 
 
-# ==========================================
-# 인증키 확인
-# ==========================================
+# --------------------------------------------------
+# 화면 제목
+# --------------------------------------------------
+st.title("🕒 서울 장소별 시각 혼잡도 기록")
+st.write(
+    "서울 주요 장소의 혼잡도 기록을 불러와 "
+    "장소별 시간대 인구 변화를 비교합니다."
+)
 
+st.caption(
+    "자료 출처: GitHub - seoul_congestion_log.csv"
+)
+
+# 새로고침
+if st.button("🔄 데이터 새로고침"):
+    st.cache_data.clear()
+    st.rerun()
+
+
+# --------------------------------------------------
+# 데이터 로딩 및 오류 안내
+# --------------------------------------------------
 try:
-    API_KEY = st.secrets["SEOUL_KEY"]
+    with st.spinner("서울 혼잡도 기록을 불러오는 중입니다..."):
+        df, conversion_errors = load_data()
 
-except Exception:
-
+except requests.exceptions.Timeout:
     st.error(
-        "서울시 API 인증키가 등록되어 있지 않습니다."
+        "데이터를 불러오지 못했습니다. "
+        "GitHub 서버 응답 시간이 초과되었습니다. "
+        "잠시 후 다시 시도해 주세요."
     )
+    st.stop()
 
-    st.markdown(
-        """
-        ### 🔑 인증키 등록 방법
-
-        1. Streamlit Community Cloud에 접속합니다.
-        2. 해당 앱의 **Manage app**을 클릭합니다.
-        3. **Settings → Secrets** 메뉴로 이동합니다.
-        4. 아래 내용을 입력합니다.
-
-        ```toml
-        SEOUL_KEY = "발급받은_서울시_API_인증키"
-        ```
-
-        5. Save를 누르고 앱을 다시 실행합니다.
-
-        인증키는 코드에 직접 입력하지 마세요.
-        """
+except requests.exceptions.HTTPError as e:
+    st.error(
+        f"GitHub 서버에서 오류를 반환했습니다. "
+        f"HTTP 상태 코드: {e.response.status_code}"
     )
+    st.stop()
 
+except requests.exceptions.ConnectionError:
+    st.error(
+        "인터넷 연결 또는 GitHub 서버 접속에 실패했습니다. "
+        "네트워크 상태를 확인해 주세요."
+    )
+    st.stop()
+
+except requests.exceptions.RequestException as e:
+    st.error(f"데이터 요청 중 오류가 발생했습니다: {e}")
+    st.stop()
+
+except pd.errors.ParserError as e:
+    st.error(
+        "CSV 파일의 형식이 올바르지 않아 읽을 수 없습니다. "
+        f"상세 내용: {e}"
+    )
+    st.stop()
+
+except UnicodeDecodeError:
+    st.error(
+        "CSV 파일의 문자 인코딩이 UTF-8 형식이 아닙니다."
+    )
+    st.stop()
+
+except Exception as e:
+    st.error(
+        f"데이터를 처리하는 중 오류가 발생했습니다: {e}"
+    )
     st.stop()
 
 
-if not str(API_KEY).strip():
+# --------------------------------------------------
+# 데이터 기본 정보
+# --------------------------------------------------
+valid_time = df["시각"].dropna()
 
-    st.error(
-        "SEOUL_KEY가 비어 있습니다. "
-        "Streamlit Secrets에 올바른 인증키를 등록하세요."
-    )
-
+if valid_time.empty:
+    st.error("유효한 시각 데이터가 하나도 없습니다.")
     st.stop()
 
+start_date = valid_time.min().strftime("%Y-%m-%d")
+end_date = valid_time.max().strftime("%Y-%m-%d")
 
-# ==========================================
-# 데이터 불러오기
-# ==========================================
+place_count = df["코드"].nunique()
+total_rows = len(df)
 
-try:
+st.subheader("데이터 기본 정보")
 
-    areas = load_area_list()
+col1, col2, col3, col4 = st.columns(4)
 
-except Exception:
-
-    st.error(
-        "장소 목록 CSV 파일을 불러오지 못했습니다. "
-        "GitHub 파일 주소와 CSV 열 이름을 확인하세요."
-    )
-
-    st.stop()
+col1.metric("기록 시작 날짜", start_date)
+col2.metric("기록 마지막 날짜", end_date)
+col3.metric("장소 수", f"{place_count:,}곳")
+col4.metric("전체 행 수", f"{total_rows:,}행")
 
 
-if len(areas) != 121:
+# --------------------------------------------------
+# 자료형 변환 결과
+# --------------------------------------------------
+st.subheader("자료형 변환 결과")
 
+st.write(
+    "시각은 날짜·시간 자료형으로, 인구min과 인구max는 "
+    "숫자형으로 변환했습니다. 코드는 숫자 계산을 하지 않도록 "
+    "문자열 자료형으로 유지했습니다."
+)
+
+error_col1, error_col2, error_col3 = st.columns(3)
+
+error_col1.metric(
+    "시각 변환 실패",
+    f"{conversion_errors['시각']:,}건"
+)
+
+error_col2.metric(
+    "인구min 변환 실패",
+    f"{conversion_errors['인구min']:,}건"
+)
+
+error_col3.metric(
+    "인구max 변환 실패",
+    f"{conversion_errors['인구max']:,}건"
+)
+
+if any(conversion_errors.values()):
     st.warning(
-        f"CSV에서 확인된 장소는 {len(areas)}곳입니다. "
-        "요청한 121곳과 다릅니다. "
-        "CSV 파일 내용을 확인해 주세요."
+        "자료형 변환에 실패한 값은 해당 분석에서 "
+        "사용할 수 없습니다."
+    )
+else:
+    st.success("시각 및 인구 데이터 변환에 실패한 값이 없습니다.")
+
+
+# --------------------------------------------------
+# 장소 선택
+# --------------------------------------------------
+st.divider()
+st.subheader("장소 선택")
+
+place_table = (
+    df[["코드", "지역명"]]
+    .dropna(subset=["코드", "지역명"])
+    .drop_duplicates()
+    .sort_values("지역명")
+)
+
+if place_table.empty:
+    st.error("선택할 수 있는 장소 정보가 없습니다.")
+    st.stop()
+
+# 지역명이 같은 경우에도 코드를 기준으로 구분
+place_options = {
+    f"{row['지역명']} ({row['코드']})": row["코드"]
+    for _, row in place_table.iterrows()
+}
+
+selected_label = st.selectbox(
+    "분석할 장소를 선택하세요.",
+    options=list(place_options.keys())
+)
+
+selected_code = place_options[selected_label]
+
+selected_name = place_table.loc[
+    place_table["코드"] == selected_code,
+    "지역명"
+].iloc[0]
+
+st.write(f"**선택한 장소: {selected_name}**")
+
+
+# --------------------------------------------------
+# 선택한 장소의 기록 추출
+# --------------------------------------------------
+place_df = df[
+    df["코드"] == selected_code
+].copy()
+
+# 시각이 유효한 기록만 대상으로 중복 확인
+place_with_time = place_df.dropna(
+    subset=["시각"]
+).copy()
+
+# 중복 기준:
+# 같은 장소(코드)에서 동일한 날짜·시각에 수집된 기록
+duplicate_count = int(
+    place_with_time.duplicated(
+        subset=["코드", "시각"],
+        keep="last"
+    ).sum()
+)
+
+# 중복 기록이 있으면 가장 마지막 행만 남김
+# 즉, 동일 장소·동일 시각의 중복 행은 마지막 행을 채택
+place_deduplicated = place_with_time.drop_duplicates(
+    subset=["코드", "시각"],
+    keep="last"
+).copy()
+
+
+# --------------------------------------------------
+# 중복 기록 안내
+# --------------------------------------------------
+st.subheader("중복 기록 확인")
+
+if duplicate_count > 0:
+    st.warning(
+        f"동일 장소·동일 날짜 및 시각의 중복 기록이 "
+        f"{duplicate_count:,}건 발견되었습니다."
+    )
+
+    st.write(
+        "평균 계산 전에 중복 기록을 처리합니다. "
+        "같은 장소와 동일한 날짜·시각을 하나의 기록으로 보고, "
+        "**마지막 행만 남기고 나머지는 제외**합니다."
+    )
+else:
+    st.success(
+        "선택한 장소에서 동일 날짜·시각의 중복 기록이 없습니다."
     )
 
 
-if "loaded_data" not in st.session_state:
+# --------------------------------------------------
+# 시간대별 평균 계산
+# --------------------------------------------------
+# 시각과 인구max가 모두 유효한 기록만 사용
+analysis_df = place_deduplicated.dropna(
+    subset=["시각", "인구max"]
+).copy()
 
-    st.session_state.loaded_data = None
+# 0~23시 추출
+analysis_df["시간"] = analysis_df["시각"].dt.hour
+
+# 관측 날짜
+analysis_df["관측날짜"] = (
+    analysis_df["시각"].dt.date
+)
+
+# 시간별 평균, 기록 수, 서로 다른 관측 날짜 수
+hourly = (
+    analysis_df
+    .groupby("시간")
+    .agg(
+        평균=("인구max", "mean"),
+        기록수=("인구max", "count"),
+        관측날짜수=("관측날짜", "nunique")
+    )
+    .reset_index()
+)
+
+# 0~23시 전체 시간대를 만들고 기록이 없는 시간은 NaN 유지
+all_hours = pd.DataFrame({
+    "시간": range(24)
+})
+
+hourly = all_hours.merge(
+    hourly,
+    on="시간",
+    how="left"
+)
+
+# 평균을 0으로 채우지 않음
+# 기록이 없는 시각은 NaN으로 유지
+
+missing_hours = int(
+    hourly["평균"].isna().sum()
+)
 
 
-# 강제 새로고침 버튼
-col1, col2 = st.columns([1, 4])
+# --------------------------------------------------
+# 시간대별 그래프
+# --------------------------------------------------
+st.divider()
+st.subheader("시간대별 추정 인구 상한의 평균")
 
-with col1:
+st.write(
+    f"**{selected_name}** 장소의 0시부터 23시까지 "
+    "시간대별 추정 인구 상한의 평균입니다."
+)
 
-    refresh = st.button(
-        "🔄 데이터 새로고침",
+if analysis_df.empty:
+    st.warning(
+        "선택한 장소에는 시각과 인구max가 모두 유효한 "
+        "기록이 없습니다. 그래프를 그릴 수 없습니다."
+    )
+
+else:
+    chart_df = hourly.dropna(
+        subset=["평균"]
+    ).copy()
+
+    fig = go.Figure()
+
+    fig.add_trace(
+        go.Bar(
+            x=chart_df["시간"],
+            y=chart_df["평균"],
+            customdata=chart_df[
+                ["기록수", "관측날짜수"]
+            ].to_numpy(),
+            marker_color="#2E86AB",
+            hovertemplate=(
+                "시각: %{x}시<br>"
+                "추정 인구 상한의 평균: %{y:,.1f}명<br>"
+                "기록 수: %{customdata[0]:,}건<br>"
+                "서로 다른 관측 날짜 수: %{customdata[1]:,}일"
+                "<extra></extra>"
+            )
+        )
+    )
+
+    fig.update_layout(
+        title=(
+            f"{selected_name} - "
+            "시각별 추정 인구 상한의 평균"
+        ),
+        xaxis_title="시각",
+        yaxis_title="추정 인구 상한의 평균",
+        xaxis=dict(
+            tickmode="linear",
+            tick0=0,
+            dtick=1,
+            range=[-0.5, 23.5]
+        ),
+        yaxis=dict(
+            rangemode="tozero"
+        ),
+        hovermode="closest",
+        height=550
+    )
+
+    st.plotly_chart(
+        fig,
         use_container_width=True
     )
 
-if refresh:
-
-    fetch_all_data.clear()
-
-    st.session_state.loaded_data = None
-
-
-if st.session_state.loaded_data is None:
-
-    with st.spinner(
-        "서울시 121개 장소의 실시간 데이터를 조회하고 있습니다. "
-        "잠시 기다려 주세요."
-    ):
-
-        try:
-
-            data = fetch_all_data(API_KEY)
-
-            st.session_state.loaded_data = data
-
-        except Exception:
-
-            st.error(
-                "데이터 조회 중 오류가 발생했습니다. "
-                "API 인증키, 네트워크 및 CSV 파일을 확인하세요."
-            )
-
-            st.stop()
-
-
-result_df, failure_df, loaded_at, total_count = (
-    st.session_state.loaded_data
-)
-
-
-# ==========================================
-# 조회 결과 요약
-# ==========================================
-
-success_count = len(result_df)
-failure_count = len(failure_df)
-
-with col2:
+    st.info(
+        f"기록이 없는 시각은 총 **{missing_hours}개**입니다. "
+        "해당 시각의 평균은 0으로 바꾸지 않고 비워 두었습니다."
+    )
 
     st.caption(
-        f"마지막 데이터 조회: {loaded_at}"
+        "위 평균은 중복 기록을 처리한 뒤 시각과 인구max가 "
+        "유효한 상태로 남아 있는 기록만으로 계산한 값입니다. "
+        "기록이 없거나 인구max를 숫자로 변환하지 못한 행은 "
+        "평균 계산에 포함되지 않습니다."
     )
 
 
-m1, m2, m3 = st.columns(3)
-
-m1.metric(
-    "전체 조회 장소",
-    f"{total_count}곳"
-)
-
-m2.metric(
-    "조회 성공",
-    f"{success_count}곳"
-)
-
-m3.metric(
-    "조회 실패",
-    f"{failure_count}곳"
-)
-
+# --------------------------------------------------
+# 시간대별 집계표
+# --------------------------------------------------
 st.divider()
+st.subheader("시간대별 집계표")
 
+display_df = hourly.copy()
 
-# ==========================================
-# 실패 장소 안내
-# ==========================================
-
-if failure_count > 0:
-
-    with st.expander(
-        f"⚠️ 조회 실패 장소 확인 ({failure_count}곳)"
-    ):
-
-        st.dataframe(
-            failure_df,
-            use_container_width=True,
-            hide_index=True
-        )
-
-        st.caption(
-            "조회 실패 장소는 지도에서 제외하며 "
-            "인구 0명으로 계산하지 않습니다."
-        )
-
-
-# ==========================================
-# 분류 체크박스
-# ==========================================
-
-st.subheader("📌 장소 분류 선택")
-
-category_values = (
-    areas["CATEGORY"]
-    .dropna()
-    .astype(str)
-    .unique()
-    .tolist()
+display_df["시간"] = (
+    display_df["시간"].astype(str) + "시"
 )
 
-park_categories = [
-    c for c in category_values if "공원" in c
-]
-
-commerce_categories = [
-    c for c in category_values if "상권" in c
-]
-
-other_categories = [
-    c for c in category_values
-    if c not in park_categories
-    and c not in commerce_categories
-]
-
-c1, c2, c3 = st.columns(3)
-
-with c1:
-
-    show_park = st.checkbox(
-        "🌳 공원",
-        value=True
-    )
-
-with c2:
-
-    show_commerce = st.checkbox(
-        "🏬 상권",
-        value=True
-    )
-
-with c3:
-
-    show_other = st.checkbox(
-        "기타 분류",
-        value=True
-    )
-
-
-selected_categories = []
-
-if show_park:
-    selected_categories += park_categories
-
-if show_commerce:
-    selected_categories += commerce_categories
-
-if show_other:
-    selected_categories += other_categories
-
-
-# ==========================================
-# 지도 데이터 준비
-# ==========================================
-
-map_df = result_df.copy()
-
-if not map_df.empty:
-
-    map_df = map_df[
-        map_df["CATEGORY"].isin(
-            selected_categories
-        )
-    ].copy()
-
-    # 실시간 인구 최댓값에 따른 점 크기
-    max_population = max(
-        float(map_df["AREA_PPLTN_MAX"].max())
-        if not map_df.empty else 1,
-        1
-    )
-
-    def calculate_radius(value):
-
-        ratio = math.sqrt(
-            max(float(value), 0) / max_population
-        )
-
-        return 6 + 22 * ratio
-
-    map_df["RADIUS"] = map_df[
-        "AREA_PPLTN_MAX"
-    ].apply(calculate_radius)
-
-    # 혼잡도별 색상
-    def get_color(level):
-
-        return CONGESTION_COLORS.get(
-            str(level).strip(),
-            UNKNOWN_COLOR
-        )
-
-    map_df["COLOR"] = map_df[
-        "AREA_CONGEST_LVL"
-    ].apply(get_color)
-
-    # 숫자 표시
-    def format_number(value):
-
-        if pd.isna(value):
-            return "확인할 수 없음"
-
-        return f"{int(value):,}명"
-
-    def format_percent(value):
-
-        if pd.isna(value):
-            return "확인할 수 없음"
-
-        return f"{value:.1f}%"
-
-
-    map_df["POPULATION_RANGE"] = map_df.apply(
-        lambda row:
-        f"{format_number(row['AREA_PPLTN_MIN'])} ~ "
-        f"{format_number(row['AREA_PPLTN_MAX'])}",
-        axis=1
-    )
-
-    map_df["NON_RESIDENT"] = map_df[
-        "NON_RESNT_PPLTN_RATE"
-    ].apply(format_percent)
-
-    map_df["DATA_TIME"] = map_df[
-        "PPLTN_TIME"
-    ].fillna("확인할 수 없음")
-
-    # pydeck에서 사용할 데이터
-    map_data = map_df[
-        [
-            "AREA_NM",
-            "CATEGORY",
-            "AREA_CONGEST_LVL",
-            "POPULATION_RANGE",
-            "NON_RESIDENT",
-            "DATA_TIME",
-            "LAT",
-            "LON",
-            "RADIUS",
-            "COLOR",
-        ]
-    ].copy()
-
-    map_data = map_data.rename(
-        columns={
-            "LAT": "latitude",
-            "LON": "longitude",
-        }
-    )
-
-else:
-
-    map_data = pd.DataFrame()
-
-
-# ==========================================
-# 지도 표시
-# ==========================================
-
-st.subheader("🗺️ 서울 실시간 혼잡도 지도")
-
-if map_data.empty:
-
-    st.warning(
-        "선택한 분류에 표시할 수 있는 장소가 없습니다."
-    )
-
-else:
-
-    layer = pdk.Layer(
-        "ScatterplotLayer",
-
-        data=map_data,
-
-        get_position=[
-            "longitude",
-            "latitude"
-        ],
-
-        get_radius="RADIUS",
-
-        get_fill_color="COLOR",
-
-        get_line_color=[255, 255, 255, 220],
-
-        line_width_min_pixels=1,
-
-        stroked=True,
-
-        filled=True,
-
-        pickable=True,
-
-        auto_highlight=True,
-
-        radius_units="pixels",
-    )
-
-    view_state = pdk.ViewState(
-        latitude=37.5665,
-        longitude=126.9780,
-        zoom=10.5,
-        pitch=0,
-        bearing=0
-    )
-
-    tooltip = {
-        "html": """
-        <div style="
-            background-color: #20252d;
-            color: white;
-            padding: 12px;
-            border-radius: 8px;
-            min-width: 220px;
-        ">
-
-        <b style="font-size:16px;">
-        {AREA_NM}
-        </b>
-
-        <hr>
-
-        분류: {CATEGORY}<br>
-        혼잡도: <b>{AREA_CONGEST_LVL}</b><br>
-        실시간 인구: {POPULATION_RANGE}<br>
-        비상주 인구 비율: {NON_RESIDENT}<br>
-
-        <hr>
-
-        <span style="color:#cccccc;">
-        인구 데이터 기준 시각: {DATA_TIME}
-        </span>
-
-        </div>
-        """,
-
-        "style": {
-            "backgroundColor": "transparent",
-            "color": "white",
-        }
+display_df["평균"] = display_df["평균"].round(1)
+
+display_df = display_df.rename(
+    columns={
+        "시간": "시각",
+        "평균": "추정 인구 상한의 평균",
+        "기록수": "기록 수",
+        "관측날짜수": "서로 다른 관측 날짜 수"
     }
-
-    deck = pdk.Deck(
-        layers=[layer],
-        initial_view_state=view_state,
-        tooltip=tooltip,
-        map_style="light"
-    )
-
-    st.pydeck_chart(
-        deck,
-        use_container_width=True,
-        height=650
-    )
-
-
-# ==========================================
-# 혼잡도 범례
-# ==========================================
-
-st.markdown("### 혼잡도 색상 범례")
-
-legend_cols = st.columns(4)
-
-legend_items = [
-    ("여유", "#22c55e"),
-    ("보통", "#eab308"),
-    ("약간 붐빔", "#f97316"),
-    ("붐빔", "#dc2626"),
-]
-
-for col, (label, color) in zip(
-    legend_cols,
-    legend_items
-):
-
-    with col:
-
-        st.markdown(
-            f"""
-            <div style="
-                display:flex;
-                align-items:center;
-                gap:8px;
-            ">
-                <div style="
-                    width:16px;
-                    height:16px;
-                    border-radius:50%;
-                    background:{color};
-                "></div>
-                <b>{label}</b>
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
-
-
-# ==========================================
-# 데이터 표
-# ==========================================
-
-st.divider()
-
-st.subheader("📊 실시간 장소별 데이터")
-
-if not map_df.empty:
-
-    display_df = map_df[
-        [
-            "AREA_NM",
-            "CATEGORY",
-            "AREA_CONGEST_LVL",
-            "AREA_PPLTN_MIN",
-            "AREA_PPLTN_MAX",
-            "NON_RESNT_PPLTN_RATE",
-            "PPLTN_TIME",
-        ]
-    ].copy()
-
-    display_df.columns = [
-        "지역명",
-        "분류",
-        "혼잡도",
-        "인구 최소",
-        "인구 최대",
-        "비상주 인구 비율",
-        "인구 기준 시각",
-    ]
-
-    display_df["인구 최소"] = (
-        display_df["인구 최소"].map(
-            lambda x: f"{int(x):,}명"
-            if pd.notna(x) else "확인할 수 없음"
-        )
-    )
-
-    display_df["인구 최대"] = (
-        display_df["인구 최대"].map(
-            lambda x: f"{int(x):,}명"
-            if pd.notna(x) else "확인할 수 없음"
-        )
-    )
-
-    display_df["비상주 인구 비율"] = (
-        display_df["비상주 인구 비율"].map(
-            lambda x: f"{x:.1f}%"
-            if pd.notna(x) else "확인할 수 없음"
-        )
-    )
-
-    display_df["인구 기준 시각"] = (
-        display_df["인구 기준 시각"].fillna(
-            "확인할 수 없음"
-        )
-    )
-
-    st.dataframe(
-        display_df,
-        use_container_width=True,
-        hide_index=True
-    )
-
-else:
-
-    st.info(
-        "표시할 데이터가 없습니다."
-    )
-
-
-# ==========================================
-# 하단 정보
-# ==========================================
-
-st.divider()
-
-st.caption(
-    "데이터 출처: 서울특별시 실시간 도시데이터 Open API"
 )
 
-st.caption(
-    "장소 목록: greatsong/modudata GitHub CSV"
+st.dataframe(
+    display_df,
+    use_container_width=True,
+    hide_index=True
 )
 
-st.caption(
-    "조회 결과는 5분간 캐싱됩니다. "
-    "새로운 데이터를 확인하려면 데이터 새로고침 버튼을 누르세요."
-)
