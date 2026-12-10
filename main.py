@@ -1,35 +1,38 @@
 
-
 import streamlit as st
 import pandas as pd
 import requests
 import pydeck as pdk
+import plotly.express as px
+import numpy as np
 import xml.etree.ElementTree as ET
 import time
-from datetime import datetime
-from zoneinfo import ZoneInfo
-from urllib.parse import quote
-
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
+import os
+from io import BytesIO
 
 
-# ==================================================
-# 1. 기본 설정
-# ==================================================
+# =========================================================
+# 기본 설정
+# =========================================================
 
 st.set_page_config(
-    page_title="서울 실시간 혼잡도",
+    page_title="서울 실시간 도시데이터 대시보드",
     page_icon="🏙️",
     layout="wide"
 )
 
-AREA_CSV_URL = (
-    "https://raw.githubusercontent.com/greatsong/modudata/"
-    "main/data/seoul_area_all.csv"
+CSV_URL = (
+    "https://raw.githubusercontent.com/"
+    "greatsong/modudata/main/data/seoul_area_all.csv"
 )
 
-API_BASE_URL = "http://openapi.seoul.go.kr:8088"
+API_URL = (
+    "http://openapi.seoul.go.kr:8088/"
+    "{}/xml/citydata/1/5/{}"
+)
+
+CACHE_SECONDS = 300
+REQUEST_DELAY = 0.2
 
 AGE_COLUMNS = {
     "0~10세": "PPLTN_RATE_0",
@@ -42,50 +45,33 @@ AGE_COLUMNS = {
     "70대 이상": "PPLTN_RATE_70"
 }
 
-AGE_FIELD_NAMES = list(AGE_COLUMNS.values())
 
-AGE_LABELS = list(AGE_COLUMNS.keys())
-
-
-# ==================================================
-# 2. 공통 함수
-# ==================================================
-
-def find_column(df, candidates):
-    """CSV에서 후보 열 이름과 일치하는 열을 찾는다."""
-    normalized = {
-        str(col).strip().upper(): col
-        for col in df.columns
-    }
-
-    for candidate in candidates:
-        key = candidate.strip().upper()
-
-        if key in normalized:
-            return normalized[key]
-
-    return None
-
+# =========================================================
+# 공통 함수
+# =========================================================
 
 def to_number(value):
     """문자열을 숫자로 변환한다."""
+
     if value is None:
         return None
 
-    value = str(value).strip()
-
-    if value == "" or value.lower() in ["nan", "none"]:
-        return None
-
     try:
-        return float(value.replace(",", ""))
+        value = str(value).replace(",", "").replace("%", "").strip()
+
+        if value in ["", "-", "None", "nan"]:
+            return None
+
+        return float(value)
+
     except (ValueError, TypeError):
         return None
 
 
 def get_text(node, tag):
-    """XML 노드에서 텍스트를 안전하게 가져온다."""
-    found = node.find(tag)
+    """XML에서 특정 태그의 텍스트를 가져온다."""
+
+    found = node.find(".//" + tag)
 
     if found is None or found.text is None:
         return None
@@ -93,348 +79,365 @@ def get_text(node, tag):
     return found.text.strip()
 
 
-def get_seoul_time():
-    """현재 서울 시각을 문자열로 반환한다."""
-    return datetime.now(
-        ZoneInfo("Asia/Seoul")
-    ).strftime("%Y-%m-%d %H:%M:%S")
+def find_column(df, candidates):
+    """후보 이름 중 실제 CSV에 존재하는 열을 찾는다."""
+
+    normalized = {
+        str(col).strip().lower().replace(" ", "").replace("_", ""): col
+        for col in df.columns
+    }
+
+    for candidate in candidates:
+        key = candidate.strip().lower().replace(" ", "").replace("_", "")
+
+        if key in normalized:
+            return normalized[key]
+
+    return None
 
 
-# ==================================================
-# 3. 장소 목록 CSV 불러오기
-# ==================================================
+# =========================================================
+# 장소 목록 불러오기
+# =========================================================
 
 @st.cache_data(ttl=3600)
 def load_area_list():
-    response = requests.get(
-        AREA_CSV_URL,
-        timeout=30
-    )
 
+    response = requests.get(CSV_URL, timeout=30)
     response.raise_for_status()
 
-    from io import BytesIO
-
-    areas = pd.read_csv(
-        BytesIO(response.content),
-        encoding="utf-8-sig",
-        dtype=str
-    )
+    try:
+        df = pd.read_csv(BytesIO(response.content), encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        df = pd.read_csv(BytesIO(response.content), encoding="cp949")
 
     code_col = find_column(
-        areas,
-        ["코드", "AREA_CD", "AREA_CODE", "장소코드", "CODE"]
+        df,
+        ["코드", "장소코드", "AREA_CD", "AREA_CODE", "CODE"]
     )
 
     name_col = find_column(
-        areas,
-        ["지역명", "AREA_NM", "장소명", "NAME"]
+        df,
+        ["지역명", "장소명", "AREA_NM", "AREA_NAME", "NAME"]
     )
 
     category_col = find_column(
-        areas,
-        ["분류", "AREA_TYPE", "카테고리", "분류명", "CATEGORY"]
+        df,
+        ["분류", "카테고리", "CATEGORY", "TYPE"]
     )
 
     lat_col = find_column(
-        areas,
+        df,
         ["위도", "LAT", "LATITUDE"]
     )
 
     lon_col = find_column(
-        areas,
-        ["경도", "LNG", "LON", "LONGITUDE"]
+        df,
+        ["경도", "LON", "LNG", "LONGITUDE"]
     )
 
     required = {
-        "코드": code_col,
+        "장소 코드": code_col,
         "지역명": name_col,
         "분류": category_col,
         "위도": lat_col,
         "경도": lon_col
     }
 
-    missing = [
-        name for name, col in required.items()
-        if col is None
-    ]
+    missing = [name for name, col in required.items() if col is None]
 
     if missing:
         raise ValueError(
-            "장소 CSV에서 필요한 열을 찾지 못했습니다: "
+            "CSV에서 다음 열을 찾을 수 없습니다: "
             + ", ".join(missing)
-            + "\n현재 CSV 열 이름: "
-            + ", ".join(map(str, areas.columns))
+            + "\n현재 CSV 열: "
+            + ", ".join(map(str, df.columns))
         )
 
     result = pd.DataFrame({
-        "코드": areas[code_col].astype("string").str.strip(),
-        "지역명": areas[name_col].astype("string").str.strip(),
-        "분류": areas[category_col].astype("string").str.strip(),
-        "위도": pd.to_numeric(areas[lat_col], errors="coerce"),
-        "경도": pd.to_numeric(areas[lon_col], errors="coerce")
+        "장소코드": df[code_col].astype(str).str.strip(),
+        "지역명": df[name_col].astype(str).str.strip(),
+        "분류": df[category_col].astype(str).str.strip(),
+        "위도": pd.to_numeric(df[lat_col], errors="coerce"),
+        "경도": pd.to_numeric(df[lon_col], errors="coerce")
     })
 
-    result = result.dropna(
-        subset=["코드", "지역명", "위도", "경도"]
-    )
-
-    result = result[
-        result["코드"].astype(str).str.strip() != ""
-    ]
-
-    result = result.drop_duplicates(
-        subset=["코드"],
-        keep="first"
-    )
-
-    return result.reset_index(drop=True)
-
-
-# ==================================================
-# 4. 서울 실시간 도시데이터 API 조회
-# ==================================================
-
-def parse_api_response(xml_text, area):
-    """장소 한 곳의 API XML 응답을 분석한다."""
-
-    root = ET.fromstring(xml_text)
-
-    result_code = root.findtext(".//RESULT/RESULT.CODE")
-
-    if result_code and result_code != "INFO-000":
-        message = root.findtext(".//RESULT/RESULT.MESSAGE")
-        raise ValueError(
-            f"API 응답 오류 {result_code}: {message}"
-        )
-
-    # 실시간 인구현황 노드 찾기
-    live_node = root.find(
-        ".//LIVE_PPLTN_STTS/LIVE_PPLTN_STTS"
-    )
-
-    if live_node is None:
-        live_node = root.find(".//LIVE_PPLTN_STTS")
-
-    if live_node is None:
-        raise ValueError("실시간 인구현황 데이터가 없습니다.")
-
-    data = {
-        "코드": str(area["코드"]),
-        "지역명": str(area["지역명"]),
-        "분류": str(area["분류"]),
-        "위도": float(area["위도"]),
-        "경도": float(area["경도"])
-    }
-
-    # 혼잡도 및 인구 범위
-    data["혼잡도"] = get_text(
-        live_node, "AREA_CONGEST_LVL"
-    )
-
-    data["인구min"] = to_number(
-        get_text(live_node, "AREA_PPLTN_MIN")
-    )
-
-    data["인구max"] = to_number(
-        get_text(live_node, "AREA_PPLTN_MAX")
-    )
-
-    data["인구기준시각"] = get_text(
-        live_node, "PPLTN_TIME"
-    )
-
-    data["비상주비율"] = to_number(
-        get_text(live_node, "NON_RESNT_PPLTN_RATE")
-    )
-
-    # 연령대별 비율
-    for age_label, field_name in AGE_COLUMNS.items():
-        data[age_label] = to_number(
-            get_text(live_node, field_name)
-        )
-
-    # 청년 비율: 20대 + 30대
-    if (
-        data["20대"] is not None
-        and data["30대"] is not None
-    ):
-        data["청년 비율"] = (
-            data["20대"] + data["30대"]
-        )
-    else:
-        data["청년 비율"] = None
-
-    # 60대 이상 비율: 60대 + 70대 이상
-    if (
-        data["60대"] is not None
-        and data["70대 이상"] is not None
-    ):
-        data["60대 이상 비율"] = (
-            data["60대"] + data["70대 이상"]
-        )
-    else:
-        data["60대 이상 비율"] = None
-
-    return data
-
-
-@st.cache_data(ttl=300)
-def fetch_all_data(api_key, area_records):
-    """121곳을 순차적으로 조회하고 5분간 캐시한다."""
-
-    results = []
-    failures = []
-
-    for index, area in enumerate(area_records):
-        code = str(area["코드"]).strip()
-
-        encoded_code = quote(code, safe="")
-
-        url = (
-            f"{API_BASE_URL}/{api_key}/xml/"
-            f"citydata/1/5/{encoded_code}"
-        )
-
-        try:
-            response = requests.get(
-                url,
-                timeout=20
-            )
-
-            response.raise_for_status()
-
-            parsed = parse_api_response(
-                response.text,
-                area
-            )
-
-            results.append(parsed)
-
-        except Exception as e:
-            # 인증키나 전체 URL은 오류 메시지에 포함하지 않는다.
-            failures.append({
-                "지역명": str(area["지역명"]),
-                "코드": code,
-                "오류": str(e)[:200]
-            })
-
-        # API 서버에 요청이 몰리지 않도록 순차 호출
-        if index < len(area_records) - 1:
-            time.sleep(0.2)
-
-    loaded_at = get_seoul_time()
-
-    return (
-        pd.DataFrame(results),
-        failures,
-        loaded_at
-    )
-
-
-# ==================================================
-# 5. 지도용 데이터 가공
-# ==================================================
-
-def congestion_color(value):
-    """혼잡도에 따른 지도 색상."""
-
-    colors = {
-        "여유": [46, 204, 113, 190],
-        "보통": [241, 196, 15, 200],
-        "약간 붐빔": [230, 126, 34, 210],
-        "붐빔": [231, 76, 60, 220]
-    }
-
-    return colors.get(
-        str(value).strip(),
-        [130, 130, 130, 180]
-    )
-
-
-def youth_color(value):
-    """청년 비율에 따른 초록-노랑-빨강 색상."""
-
-    if pd.isna(value):
-        return [150, 150, 150, 180]
-
-    value = max(0, min(100, float(value)))
-
-    if value <= 25:
-        ratio = value / 25
-        return [
-            int(40 + 215 * ratio),
-            180,
-            70,
-            210
-        ]
-
-    if value <= 50:
-        ratio = (value - 25) / 25
-        return [
-            255,
-            int(180 - 100 * ratio),
-            50,
-            210
-        ]
-
-    ratio = (value - 50) / 50
-
-    return [
-        255,
-        int(80 - 50 * ratio),
-        50,
-        220
-    ]
-
-
-def add_map_radius(df):
-    """인구 최댓값에 따라 점 크기를 계산한다."""
-
-    result = df.copy()
-
-    population = pd.to_numeric(
-        result["인구max"],
-        errors="coerce"
-    )
-
-    valid = population.dropna()
-
-    if valid.empty:
-        result["점크기"] = 8
-        return result
-
-    min_pop = valid.min()
-    max_pop = valid.max()
-
-    if max_pop == min_pop:
-        result["점크기"] = 16
-    else:
-        result["점크기"] = (
-            7
-            + (
-                (population - min_pop)
-                / (max_pop - min_pop)
-            ) * 21
-        )
-
-    result["점크기"] = (
-        result["점크기"]
-        .fillna(7)
-        .clip(7, 28)
-    )
+    result = result.dropna(subset=["위도", "경도"])
+    result = result.drop_duplicates(subset=["장소코드"])
 
     return result
 
 
+# =========================================================
+# 서울 실시간 도시데이터 API
+# =========================================================
+
+def parse_api_response(xml_text, area_code):
+
+    root = ET.fromstring(xml_text)
+
+    # API 오류 응답 확인
+    result_node = root.find(".//RESULT")
+
+    if result_node is not None:
+        code = get_text(result_node, "CODE")
+        message = get_text(result_node, "MESSAGE")
+
+        if code and code != "INFO-000":
+            raise ValueError(f"{code}: {message}")
+
+    live_node = root.find(".//LIVE_PPLTN_STTS")
+
+    if live_node is None:
+        raise ValueError("실시간 인구 데이터가 응답에 없습니다.")
+
+    data = {
+        "장소코드": area_code,
+        "지역명": get_text(live_node, "AREA_NM"),
+        "혼잡도": get_text(live_node, "AREA_CONGEST_LVL"),
+        "혼잡도설명": get_text(live_node, "AREA_CONGEST_MSG"),
+        "인구min": to_number(
+            get_text(live_node, "AREA_PPLTN_MIN")
+        ),
+        "인구max": to_number(
+            get_text(live_node, "AREA_PPLTN_MAX")
+        ),
+        "비거주자비율": to_number(
+            get_text(live_node, "NON_RESNT_PPLTN_RATE")
+        ),
+        "기준시각": get_text(live_node, "PPLTN_TIME")
+    }
+
+    # 연령대별 비율
+    for age_name, api_field in AGE_COLUMNS.items():
+        data[age_name] = to_number(
+            get_text(live_node, api_field)
+        )
+
+    # 청년 비율 = 20대 + 30대
+    age20 = data.get("20대")
+    age30 = data.get("30대")
+
+    if age20 is not None and age30 is not None:
+        data["청년비율"] = age20 + age30
+    else:
+        data["청년비율"] = None
+
+    # 60대 이상 비율
+    age60 = data.get("60대")
+    age70 = data.get("70대 이상")
+
+    if age60 is not None and age70 is not None:
+        data["60대이상비율"] = age60 + age70
+    else:
+        data["60대이상비율"] = None
+
+    return data
+
+
+def fetch_one_area(api_key, area_code):
+
+    url = API_URL.format(api_key, area_code)
+
+    response = requests.get(url, timeout=20)
+    response.raise_for_status()
+
+    return parse_api_response(response.text, area_code)
+
+
+@st.cache_data(ttl=CACHE_SECONDS, show_spinner=False)
+def fetch_all_data(api_key, area_records):
+
+    results = []
+    failures = []
+
+    progress = st.progress(0)
+    status = st.empty()
+
+    total = len(area_records)
+
+    for index, area in enumerate(area_records):
+
+        code = str(area["장소코드"])
+
+        status.text(
+            f"실시간 데이터 조회 중: "
+            f"{index + 1}/{total} - {area['지역명']}"
+        )
+
+        try:
+            result = fetch_one_area(api_key, code)
+
+            # CSV의 지역명과 좌표를 기준으로 결합
+            result["지역명"] = (
+                result.get("지역명")
+                or area["지역명"]
+            )
+
+            result["분류"] = area["분류"]
+            result["위도"] = area["위도"]
+            result["경도"] = area["경도"]
+
+            results.append(result)
+
+        except Exception as e:
+            failures.append({
+                "지역명": area["지역명"],
+                "장소코드": code,
+                "오류": str(e)
+            })
+
+        progress.progress((index + 1) / total)
+
+        if index < total - 1:
+            time.sleep(REQUEST_DELAY)
+
+    status.empty()
+    progress.empty()
+
+    return pd.DataFrame(results), pd.DataFrame(failures)
+
+
+# =========================================================
+# 혼잡도 색상
+# =========================================================
+
+def congestion_color(level):
+
+    level = str(level or "")
+
+    if "여유" in level:
+        return [46, 160, 90, 210]
+
+    elif "보통" in level:
+        return [235, 190, 55, 220]
+
+    elif "약간 붐빔" in level:
+        return [245, 135, 45, 230]
+
+    elif "붐빔" in level:
+        return [235, 65, 55, 240]
+
+    return [130, 130, 130, 180]
+
+
+def youth_color(value):
+
+    if pd.isna(value):
+        return [130, 130, 130, 180]
+
+    if value < 15:
+        return [60, 130, 210, 220]
+
+    elif value < 25:
+        return [70, 180, 170, 220]
+
+    elif value < 35:
+        return [240, 180, 55, 230]
+
+    return [235, 85, 65, 240]
+
+
+# =========================================================
+# 지도용 데이터 만들기
+# =========================================================
+
+def add_map_radius(df):
+    """
+    실시간 인구 최댓값에 따라 원의 크기를 계산한다.
+
+    인구 최댓값이 클수록 큰 원으로 표시한다.
+    제곱근 비례 방식을 사용해 작은 장소도 구분되도록 한다.
+    """
+
+    map_data = df.copy()
+
+    population = pd.to_numeric(
+        map_data["인구max"],
+        errors="coerce"
+    ).fillna(0).clip(lower=0)
+
+    max_population = population.max()
+
+    if max_population <= 0:
+        map_data["점크기"] = 6.0
+
+    else:
+        map_data["점크기"] = (
+            6 + 24 * np.sqrt(population / max_population)
+        )
+
+    return map_data
+
+
+# =========================================================
+# PyDeck 지도
+# =========================================================
+
 def make_map(df, color_column, tooltip):
-    """PyDeck 지도 생성."""
 
     if df.empty:
         st.warning("지도에 표시할 데이터가 없습니다.")
         return
 
     map_data = add_map_radius(df)
+
+    map_data["위도"] = pd.to_numeric(
+        map_data["위도"],
+        errors="coerce"
+    )
+
+    map_data["경도"] = pd.to_numeric(
+        map_data["경도"],
+        errors="coerce"
+    )
+
+    map_data["점크기"] = pd.to_numeric(
+        map_data["점크기"],
+        errors="coerce"
+    )
+
+    map_data = map_data.dropna(
+        subset=["위도", "경도", "점크기"]
+    )
+
+    map_data = map_data[
+        map_data["위도"].between(37.0, 38.0)
+        & map_data["경도"].between(126.0, 128.0)
+    ].copy()
+
+    if map_data.empty:
+        st.warning(
+            "유효한 위도·경도 데이터가 없어 지도를 표시할 수 없습니다."
+        )
+        return
+
+    # 지도에 필요한 데이터만 추려서 전달
+    records = []
+
+    for _, row in map_data.iterrows():
+
+        record = {
+            "지역명": str(row.get("지역명", "")),
+            "혼잡도": str(row.get("혼잡도", "정보 없음")),
+            "인구최대": (
+                f"{row['인구max']:,.0f}명"
+                if pd.notna(row.get("인구max"))
+                else "정보 없음"
+            ),
+            "청년비율표시": (
+                f"{row['청년비율']:.1f}%"
+                if pd.notna(row.get("청년비율"))
+                else "정보 없음"
+            ),
+            "기준시각": str(row.get("기준시각", "")),
+            "위도": float(row["위도"]),
+            "경도": float(row["경도"]),
+            "점크기": float(row["점크기"]),
+            "지도색": row[color_column]
+        }
+
+        records.append(record)
 
     view_state = pdk.ViewState(
         latitude=37.5665,
@@ -445,14 +448,15 @@ def make_map(df, color_column, tooltip):
 
     layer = pdk.Layer(
         "ScatterplotLayer",
-        data=map_data,
-        get_position="[경도, 위도]",
+        data=records,
+        get_position=["경도", "위도"],
         get_radius="점크기",
-        get_fill_color=color_column,
+        radius_units="pixels",
+        get_fill_color="지도색",
         get_line_color=[40, 40, 40, 180],
         line_width_min_pixels=1,
-        radius_min_pixels=5,
-        radius_max_pixels=28,
+        radius_min_pixels=6,
+        radius_max_pixels=30,
         pickable=True,
         auto_highlight=True
     )
@@ -460,6 +464,7 @@ def make_map(df, color_column, tooltip):
     deck = pdk.Deck(
         layers=[layer],
         initial_view_state=view_state,
+        map_style=None,
         tooltip={
             "html": tooltip,
             "style": {
@@ -471,671 +476,498 @@ def make_map(df, color_column, tooltip):
         }
     )
 
+    st.caption(f"지도 표시 데이터: {len(records)}곳")
+
     st.pydeck_chart(
         deck,
-        use_container_width=True
+        use_container_width=True,
+        height=600
     )
 
 
-# ==================================================
-# 6. 화면 제목
-# ==================================================
+# =========================================================
+# 데이터 가공
+# =========================================================
 
-st.title("🏙️ 서울 실시간 혼잡도 대시보드")
+def prepare_data(df):
 
-st.write(
-    "서울 주요 장소 121곳의 실시간 인구와 혼잡도, "
-    "연령대별 인구 비율을 지도와 그래프로 확인합니다."
-)
+    if df.empty:
+        return df
+
+    df = df.copy()
+
+    numeric_columns = [
+        "인구min",
+        "인구max",
+        "청년비율",
+        "60대이상비율",
+        "비거주자비율"
+    ] + list(AGE_COLUMNS.keys())
+
+    for col in numeric_columns:
+        if col in df.columns:
+            df[col] = pd.to_numeric(
+                df[col],
+                errors="coerce"
+            )
+
+    df["지도색_혼잡"] = df["혼잡도"].apply(congestion_color)
+    df["지도색_청년"] = df["청년비율"].apply(youth_color)
+
+    return df
+
+
+# =========================================================
+# 화면 구성
+# =========================================================
+
+st.title("🏙️ 서울 실시간 도시데이터 대시보드")
 
 st.caption(
-    "서울시 실시간 도시데이터 Open API를 이용합니다. "
-    "데이터는 5분간 캐시됩니다."
+    "서울 주요 장소의 실시간 인구와 혼잡도, "
+    "연령대별 인구 비율을 확인합니다."
 )
 
 
-# ==================================================
-# 7. 인증키 확인
-# ==================================================
+# =========================================================
+# API 키 확인
+# =========================================================
 
 try:
-    SEOUL_KEY = st.secrets["SEOUL_KEY"]
-
+    API_KEY = st.secrets["SEOUL_KEY"]
 except Exception:
+    API_KEY = os.getenv("SEOUL_KEY")
+
+if not API_KEY:
     st.error(
-        "서울시 API 인증키를 찾을 수 없습니다.\n\n"
-        "Streamlit Cloud의 앱 설정에서 "
-        "Settings → Secrets에 다음 내용을 입력해 주세요."
+        "서울 실시간 도시데이터 API 키를 찾을 수 없습니다.\n\n"
+        "Streamlit Cloud의 Settings → Secrets에 "
+        "SEOUL_KEY를 등록해 주세요."
     )
 
-    st.code(
-        'SEOUL_KEY = "발급받은_서울시_API_인증키"'
-    )
-
+    st.code('SEOUL_KEY = "발급받은_API_키"')
     st.stop()
 
 
-# ==================================================
-# 8. 장소 목록 불러오기
-# ==================================================
+# =========================================================
+# 장소 목록 불러오기
+# =========================================================
 
 try:
-    with st.spinner("서울 장소 목록을 불러오는 중입니다..."):
-        areas = load_area_list()
-
-except requests.exceptions.RequestException:
-    st.error(
-        "장소 목록 CSV를 다운로드하지 못했습니다. "
-        "GitHub 주소나 인터넷 연결을 확인해 주세요."
-    )
-    st.stop()
+    area_df = load_area_list()
 
 except Exception as e:
-    st.error(f"장소 목록을 읽는 중 오류가 발생했습니다: {e}")
+    st.error(f"장소 목록을 불러오지 못했습니다: {e}")
     st.stop()
 
 
-# ==================================================
-# 9. 실시간 API 조회
-# ==================================================
+st.sidebar.header("🔎 조회 설정")
 
-st.subheader("실시간 데이터 조회")
-
-col1, col2 = st.columns(2)
-
-col1.metric(
-    "조회 대상 장소",
-    f"{len(areas):,}곳"
+st.sidebar.write(
+    f"조회 대상 장소: **{len(area_df)}곳**"
 )
 
-if st.button("🔄 실시간 데이터 새로고침"):
-    fetch_all_data.clear()
+if st.sidebar.button("🔄 실시간 데이터 새로고침"):
+    st.cache_data.clear()
     st.rerun()
 
-try:
-    with st.spinner(
-        f"{len(areas)}곳의 실시간 데이터를 순차적으로 조회하고 있습니다..."
-    ):
-        live_df, failures, loaded_at = fetch_all_data(
-            SEOUL_KEY,
-            areas.to_dict("records")
+
+# =========================================================
+# 실시간 데이터 조회
+# =========================================================
+
+with st.spinner("서울 실시간 도시데이터를 조회하고 있습니다."):
+
+    try:
+        live_df, failure_df = fetch_all_data(
+            API_KEY,
+            area_df.to_dict("records")
         )
 
-except Exception as e:
-    st.error(f"실시간 데이터 조회 중 오류가 발생했습니다: {e}")
-    st.stop()
+    except Exception as e:
+        st.error(f"데이터 조회 중 오류가 발생했습니다: {e}")
+        st.stop()
 
-
-success_count = len(live_df)
-failure_count = len(failures)
-
-col1.metric(
-    "조회 성공",
-    f"{success_count:,}곳"
-)
-
-col2.metric(
-    "조회 실패",
-    f"{failure_count:,}곳"
-)
-
-st.caption(
-    f"데이터 불러온 시각: {loaded_at}"
-)
-
-if failure_count > 0:
-    with st.expander("조회 실패 장소 및 오류 확인"):
-        st.dataframe(
-            pd.DataFrame(failures),
-            use_container_width=True,
-            hide_index=True
-        )
 
 if live_df.empty:
     st.error(
-        "실시간 데이터를 가져온 장소가 없습니다. "
-        "API 인증키, API 이용 상태, 장소 코드를 확인해 주세요."
+        "실시간 데이터를 한 곳도 가져오지 못했습니다. "
+        "API 키와 API 응답을 확인해 주세요."
     )
+
+    if not failure_df.empty:
+        st.dataframe(failure_df, use_container_width=True)
+
     st.stop()
 
 
-# ==================================================
-# 10. 연령대 비율 변환 실패 확인
-# ==================================================
+live_df = prepare_data(live_df)
 
-age_invalid_mask = live_df[
-    AGE_LABELS
-].isna().any(axis=1)
 
-age_invalid_count = int(
-    age_invalid_mask.sum()
-)
+# =========================================================
+# 조회 결과 요약
+# =========================================================
 
-youth_invalid_count = int(
-    live_df["청년 비율"].isna().sum()
-)
+success_count = len(live_df)
+failure_count = len(failure_df)
 
-senior_invalid_count = int(
-    live_df["60대 이상 비율"].isna().sum()
-)
+col1, col2, col3 = st.columns(3)
 
-st.divider()
-st.subheader("연령대별 비율 계산 결과")
+col1.metric("조회 대상", f"{len(area_df)}곳")
+col2.metric("조회 성공", f"{success_count}곳")
+col3.metric("조회 실패", f"{failure_count}곳")
 
-age_col1, age_col2, age_col3 = st.columns(3)
 
-age_col1.metric(
-    "연령대 비율 변환이 불완전한 장소",
-    f"{age_invalid_count:,}곳"
-)
+if not failure_df.empty:
 
-age_col2.metric(
-    "청년 비율 산출 불가",
-    f"{youth_invalid_count:,}곳"
-)
-
-age_col3.metric(
-    "60대 이상 비율 산출 불가",
-    f"{senior_invalid_count:,}곳"
-)
-
-st.caption(
-    "연령대 비율 변환이 불완전한 장소는 0~10세부터 "
-    "70대 이상까지 8개 연령대 중 하나라도 숫자로 변환되지 "
-    "않은 장소입니다. 청년 비율은 20대와 30대 값이 모두 "
-    "있을 때, 60대 이상 비율은 60대와 70대 이상 값이 "
-    "모두 있을 때 계산합니다."
-)
-
-
-# ==================================================
-# 11. 기본 실시간 현황
-# ==================================================
-
-st.divider()
-st.subheader("현재 실시간 현황")
-
-valid_population = live_df["인구max"].dropna()
-
-if not valid_population.empty:
-    total_max_population = valid_population.sum()
-else:
-    total_max_population = 0
-
-congestion_counts = (
-    live_df["혼잡도"]
-    .fillna("정보 없음")
-    .value_counts()
-)
-
-summary_col1, summary_col2, summary_col3 = st.columns(3)
-
-summary_col1.metric(
-    "실시간 조회 장소",
-    f"{success_count:,}곳"
-)
-
-summary_col2.metric(
-    "실시간 인구 최댓값 합계",
-    f"{total_max_population:,.0f}명"
-)
-
-summary_col3.metric(
-    "청년 비율 평균",
-    (
-        f"{live_df['청년 비율'].mean():.1f}%"
-        if live_df["청년 비율"].notna().any()
-        else "자료 없음"
-    )
-)
-
-st.write("**혼잡도별 장소 수**")
-
-st.dataframe(
-    congestion_counts.rename("장소 수").reset_index().rename(
-        columns={"index": "혼잡도"}
-    ),
-    use_container_width=True,
-    hide_index=True
-)
-
-
-# ==================================================
-# 12. 지도 표시 필터
-# ==================================================
-
-st.divider()
-st.subheader("지도 표시 설정")
-
-filter_col1, filter_col2 = st.columns(2)
-
-with filter_col1:
-    show_park = st.checkbox(
-        "공원 표시",
-        value=True
-    )
-
-with filter_col2:
-    show_commerce = st.checkbox(
-        "상권 표시",
-        value=True
-    )
-
-
-def filter_map_data(data):
-    result = data.copy()
-
-    category = (
-        result["분류"]
-        .fillna("")
-        .astype(str)
-    )
-
-    if not show_park:
-        result = result[
-            ~category.str.contains("공원", na=False)
-        ]
-
-    if not show_commerce:
-        result = result[
-            ~category.str.contains("상권", na=False)
-        ]
-
-    return result
-
-
-map_df = filter_map_data(live_df)
-
-
-# ==================================================
-# 13. 혼잡도 지도
-# ==================================================
-
-st.divider()
-st.subheader("① 서울 실시간 혼잡도 지도")
-
-congestion_map = map_df.copy()
-
-congestion_map["지도색"] = congestion_map[
-    "혼잡도"
-].apply(congestion_color)
-
-congestion_tooltip = """
-<b>{지역명}</b><br/>
-분류: {분류}<br/>
-혼잡도: {혼잡도}<br/>
-실시간 인구: {인구min:,.0f} ~ {인구max:,.0f}명<br/>
-비상주 인구 비율: {비상주비율}%<br/>
-인구 기준 시각: {인구기준시각}
-"""
-
-make_map(
-    congestion_map,
-    "지도색",
-    congestion_tooltip
-)
-
-st.caption(
-    "점의 색은 혼잡도에 따라 표시되며, "
-    "점의 크기는 실시간 인구 최댓값에 따라 달라집니다."
-)
-
-
-# ==================================================
-# 14. 청년 비율 지도
-# ==================================================
-
-st.divider()
-st.subheader("② 서울 실시간 청년 비율 지도")
-
-youth_map = map_df.dropna(
-    subset=["청년 비율"]
-).copy()
-
-youth_map["지도색"] = youth_map[
-    "청년 비율"
-].apply(youth_color)
-
-youth_tooltip = """
-<b>{지역명}</b><br/>
-분류: {분류}<br/>
-청년 비율(20대+30대): {청년 비율} %<br/>
-실시간 인구: {인구min:,.0f} ~ {인구max:,.0f}명<br/>
-인구 기준 시각: {인구기준시각}
-"""
-
-if youth_map.empty:
-    st.warning(
-        "청년 비율을 계산할 수 있는 장소가 없어 "
-        "청년 비율 지도를 표시할 수 없습니다."
-    )
-else:
-    make_map(
-        youth_map,
-        "지도색",
-        youth_tooltip
-    )
-
-    st.caption(
-        "점의 색은 청년 비율을 나타냅니다. "
-        "초록색은 낮은 비율, 노란색은 중간 비율, "
-        "빨간색은 높은 비율을 뜻합니다. "
-        "점의 크기는 실시간 인구 최댓값에 따라 달라집니다."
-    )
-
-
-# ==================================================
-# 15. 청년 비율 상위 6곳과 60대 이상 상위 6곳
-# ==================================================
-
-st.divider()
-st.subheader("③ 청년층과 60대 이상 비율 비교")
-
-st.write(
-    "청년 비율이 높은 장소 6곳과 60대 이상 비율이 높은 "
-    "장소 6곳을 각각 선정해 연령대별 인구 비율을 비교합니다."
-)
-
-youth_top6 = (
-    live_df.dropna(subset=["청년 비율"])
-    .sort_values(
-        "청년 비율",
-        ascending=False
-    )
-    .head(6)
-    .copy()
-)
-
-senior_top6 = (
-    live_df.dropna(subset=["60대 이상 비율"])
-    .sort_values(
-        "60대 이상 비율",
-        ascending=False
-    )
-    .head(6)
-    .copy()
-)
-
-
-# ==================================================
-# 16. 상위 장소 목록
-# ==================================================
-
-rank_col1, rank_col2 = st.columns(2)
-
-with rank_col1:
-    st.markdown("**청년 비율 상위 6곳**")
-
-    if not youth_top6.empty:
-        youth_rank = youth_top6[
-            ["지역명", "분류", "청년 비율"]
-        ].copy()
-
-        youth_rank.insert(
-            0,
-            "순위",
-            range(1, len(youth_rank) + 1)
-        )
-
-        youth_rank["청년 비율"] = (
-            youth_rank["청년 비율"].round(1)
-        )
+    with st.expander("⚠️ 조회에 실패한 장소 확인"):
 
         st.dataframe(
-            youth_rank,
+            failure_df,
             use_container_width=True,
             hide_index=True
         )
-    else:
-        st.info("청년 비율을 계산할 수 있는 장소가 없습니다.")
 
-with rank_col2:
-    st.markdown("**60대 이상 비율 상위 6곳**")
 
-    if not senior_top6.empty:
-        senior_rank = senior_top6[
-            ["지역명", "분류", "60대 이상 비율"]
-        ].copy()
+# =========================================================
+# 기준 시각
+# =========================================================
 
-        senior_rank.insert(
-            0,
-            "순위",
-            range(1, len(senior_rank) + 1)
-        )
+if "기준시각" in live_df.columns:
 
-        senior_rank["60대 이상 비율"] = (
-            senior_rank["60대 이상 비율"].round(1)
-        )
+    times = live_df["기준시각"].dropna().astype(str)
 
-        st.dataframe(
-            senior_rank,
-            use_container_width=True,
-            hide_index=True
-        )
-    else:
-        st.info(
-            "60대 이상 비율을 계산할 수 있는 장소가 없습니다."
+    if not times.empty:
+        st.caption(
+            "API 응답 기준 시각: "
+            + ", ".join(times.unique()[:5])
         )
 
 
-# ==================================================
-# 17. 연령대별 누적 막대그래프
-# ==================================================
+# =========================================================
+# 필터
+# =========================================================
 
-def make_age_chart(youth_data, senior_data, loaded_at):
-    """두 집단의 연령대별 비율 누적 막대그래프."""
+st.sidebar.subheader("장소 필터")
 
-    fig = make_subplots(
-        rows=1,
-        cols=2,
-        subplot_titles=(
-            "청년 비율 상위 6곳",
-            "60대 이상 비율 상위 6곳"
-        ),
-        horizontal_spacing=0.12
-    )
+categories = sorted(
+    live_df["분류"].dropna().astype(str).unique().tolist()
+)
 
-    age_colors = [
-        "#B7D7E8",
-        "#87BBA2",
-        "#4C956C",
-        "#F4D35E",
-        "#EE964B",
-        "#F95738",
-        "#9B5DE5",
-        "#5A189A"
-    ]
+selected_categories = st.sidebar.multiselect(
+    "장소 분류",
+    categories,
+    default=categories
+)
 
-    for index, age_label in enumerate(AGE_LABELS):
-        field_values_youth = youth_data[age_label].tolist()
-        field_values_senior = senior_data[age_label].tolist()
-
-        youth_custom = youth_data[
-            AGE_LABELS
-        ].to_numpy()
-
-        senior_custom = senior_data[
-            AGE_LABELS
-        ].to_numpy()
-
-        youth_names = youth_data[
-            "지역명"
-        ].tolist()
-
-        senior_names = senior_data[
-            "지역명"
-        ].tolist()
-
-        # 청년 비율 상위 6곳
-        if not youth_data.empty:
-            fig.add_trace(
-                go.Bar(
-                    name=age_label,
-                    x=youth_names,
-                    y=field_values_youth,
-                    marker_color=age_colors[index],
-                    customdata=youth_custom,
-                    legendgroup=age_label,
-                    showlegend=True,
-                    hovertemplate=(
-                        "<b>%{x}</b><br>"
-                        "0~10세: %{customdata[0]:.1f}%<br>"
-                        "10대: %{customdata[1]:.1f}%<br>"
-                        "20대: %{customdata[2]:.1f}%<br>"
-                        "30대: %{customdata[3]:.1f}%<br>"
-                        "40대: %{customdata[4]:.1f}%<br>"
-                        "50대: %{customdata[5]:.1f}%<br>"
-                        "60대: %{customdata[6]:.1f}%<br>"
-                        "70대 이상: %{customdata[7]:.1f}%"
-                        "<extra></extra>"
-                    )
-                ),
-                row=1,
-                col=1
-            )
-
-        # 60대 이상 비율 상위 6곳
-        if not senior_data.empty:
-            fig.add_trace(
-                go.Bar(
-                    name=age_label,
-                    x=senior_names,
-                    y=field_values_senior,
-                    marker_color=age_colors[index],
-                    customdata=senior_custom,
-                    legendgroup=age_label,
-                    showlegend=False,
-                    hovertemplate=(
-                        "<b>%{x}</b><br>"
-                        "0~10세: %{customdata[0]:.1f}%<br>"
-                        "10대: %{customdata[1]:.1f}%<br>"
-                        "20대: %{customdata[2]:.1f}%<br>"
-                        "30대: %{customdata[3]:.1f}%<br>"
-                        "40대: %{customdata[4]:.1f}%<br>"
-                        "50대: %{customdata[5]:.1f}%<br>"
-                        "60대: %{customdata[6]:.1f}%<br>"
-                        "70대 이상: %{customdata[7]:.1f}%"
-                        "<extra></extra>"
-                    )
-                ),
-                row=1,
-                col=2
-            )
-
-    fig.update_layout(
-        title=(
-            "서울 주요 장소 연령대별 인구 비율 누적 비교"
-            f"<br><sup>데이터 불러온 시각: {loaded_at}</sup>"
-        ),
-        barmode="stack",
-        height=650,
-        hovermode="closest",
-        legend_title="연령대",
-        margin=dict(
-            l=40,
-            r=30,
-            t=110,
-            b=150
-        )
-    )
-
-    fig.update_xaxes(
-        title_text="지역명",
-        tickangle=-45
-    )
-
-    fig.update_yaxes(
-        title_text="연령대별 비율(%)",
-        rangemode="tozero"
-    )
-
-    return fig
-
-
-if not youth_top6.empty or not senior_top6.empty:
-    age_fig = make_age_chart(
-        youth_top6,
-        senior_top6,
-        loaded_at
-    )
-
-    st.plotly_chart(
-        age_fig,
-        use_container_width=True
-    )
-
-    st.caption(
-        "각 막대는 해당 장소의 연령대별 인구 비율을 누적해 "
-        "표시합니다. 마우스를 올리면 지역명과 8개 연령대의 "
-        "비율을 확인할 수 있습니다. 숫자로 변환되지 않은 "
-        "연령대 값은 임의로 0으로 바꾸지 않습니다."
-    )
-
-else:
-    st.warning(
-        "상위 장소를 선정할 수 있는 연령대 비율 데이터가 없습니다."
-    )
-
-
-# ==================================================
-# 18. 전체 장소 데이터 표
-# ==================================================
-
-st.divider()
-st.subheader("④ 전체 장소 실시간 데이터")
-
-display_columns = [
-    "지역명",
-    "분류",
-    "혼잡도",
-    "인구min",
-    "인구max",
-    "청년 비율",
-    "60대 이상 비율",
-    "인구기준시각"
-]
-
-display_df = live_df[
-    display_columns
+filtered_df = live_df[
+    live_df["분류"].astype(str).isin(selected_categories)
 ].copy()
 
-display_df = display_df.rename(
-    columns={
+
+if filtered_df.empty:
+    st.warning("선택한 분류에 해당하는 데이터가 없습니다.")
+    st.stop()
+
+
+# =========================================================
+# 주요 지표
+# =========================================================
+
+st.subheader("📊 서울 실시간 현황")
+
+valid_population = filtered_df["인구max"].dropna()
+valid_youth = filtered_df["청년비율"].dropna()
+
+m1, m2, m3, m4 = st.columns(4)
+
+m1.metric(
+    "조회 장소",
+    f"{len(filtered_df)}곳"
+)
+
+m2.metric(
+    "실시간 인구 최댓값 합계",
+    f"{valid_population.sum():,.0f}명"
+    if not valid_population.empty
+    else "정보 없음"
+)
+
+m3.metric(
+    "평균 청년 비율",
+    f"{valid_youth.mean():.1f}%"
+    if not valid_youth.empty
+    else "정보 없음"
+)
+
+m4.metric(
+    "혼잡 장소",
+    f"{filtered_df['혼잡도'].astype(str).str.contains('붐빔').sum()}곳"
+)
+
+
+# =========================================================
+# 탭 구성
+# =========================================================
+
+tab1, tab2, tab3, tab4 = st.tabs([
+    "🗺️ 실시간 혼잡도 지도",
+    "🧑‍🎓 청년 비율 지도",
+    "📊 연령대별 분석",
+    "📋 전체 데이터"
+])
+
+
+# =========================================================
+# 탭 1. 실시간 혼잡도 지도
+# =========================================================
+
+with tab1:
+
+    st.subheader("① 서울 실시간 장소별 혼잡도 지도")
+
+    st.markdown(
+        """
+        - 초록색: 여유
+        - 노란색: 보통
+        - 주황색: 약간 붐빔
+        - 빨간색: 붐빔
+        - **원의 크기: 실시간 인구 최댓값에 비례**
+        """
+    )
+
+    make_map(
+        filtered_df,
+        "지도색_혼잡",
+        """
+        <b>{지역명}</b><br/>
+        혼잡도: {혼잡도}<br/>
+        실시간 인구 최댓값: {인구최대}<br/>
+        기준 시각: {기준시각}
+        """
+    )
+
+
+# =========================================================
+# 탭 2. 청년 비율 지도
+# =========================================================
+
+with tab2:
+
+    st.subheader("② 서울 실시간 청년 비율 지도")
+
+    st.markdown(
+        """
+        청년 비율은 **20대와 30대 인구 비율의 합계**입니다.
+
+        - 파란색: 청년 비율 낮음
+        - 청록색: 청년 비율 중간
+        - 노란색: 청년 비율 높음
+        - 빨간색: 청년 비율 매우 높음
+        - **원의 크기: 실시간 인구 최댓값에 비례**
+        """
+    )
+
+    make_map(
+        filtered_df,
+        "지도색_청년",
+        """
+        <b>{지역명}</b><br/>
+        청년 비율: {청년비율표시}<br/>
+        실시간 인구 최댓값: {인구최대}<br/>
+        혼잡도: {혼잡도}<br/>
+        기준 시각: {기준시각}
+        """
+    )
+
+
+# =========================================================
+# 탭 3. 연령대별 분석
+# =========================================================
+
+with tab3:
+
+    st.subheader("③ 장소별 연령대 인구 비율")
+
+    age_cols = [
+        col for col in AGE_COLUMNS.keys()
+        if col in filtered_df.columns
+    ]
+
+    if not age_cols:
+        st.warning("연령대별 데이터가 없습니다.")
+
+    else:
+
+        selected_area = st.selectbox(
+            "분석할 장소 선택",
+            filtered_df["지역명"].tolist()
+        )
+
+        selected_row = filtered_df[
+            filtered_df["지역명"] == selected_area
+        ].iloc[0]
+
+        age_data = pd.DataFrame({
+            "연령대": age_cols,
+            "비율": [
+                selected_row[col]
+                for col in age_cols
+            ]
+        })
+
+        age_data = age_data.dropna(subset=["비율"])
+
+        if age_data.empty:
+            st.warning("선택한 장소의 연령대별 비율이 없습니다.")
+
+        else:
+
+            fig = px.bar(
+                age_data,
+                x="연령대",
+                y="비율",
+                text="비율",
+                title=f"{selected_area} 연령대별 인구 비율",
+                labels={
+                    "연령대": "연령대",
+                    "비율": "인구 비율(%)"
+                }
+            )
+
+            fig.update_traces(
+                texttemplate="%{text:.1f}%",
+                textposition="outside"
+            )
+
+            fig.update_layout(
+                yaxis_title="인구 비율(%)",
+                xaxis_title="연령대",
+                yaxis_range=[
+                    0,
+                    max(100, age_data["비율"].max() * 1.15)
+                ]
+            )
+
+            st.plotly_chart(
+                fig,
+                use_container_width=True
+            )
+
+            st.dataframe(
+                age_data,
+                use_container_width=True,
+                hide_index=True
+            )
+
+    st.divider()
+
+    st.subheader("청년 비율 상위 10곳")
+
+    youth_top = filtered_df.dropna(
+        subset=["청년비율"]
+    ).sort_values(
+        "청년비율",
+        ascending=False
+    ).head(10)
+
+    if not youth_top.empty:
+
+        fig = px.bar(
+            youth_top.sort_values("청년비율"),
+            x="청년비율",
+            y="지역명",
+            orientation="h",
+            text="청년비율",
+            title="청년 비율이 높은 장소 TOP 10",
+            labels={
+                "청년비율": "청년 비율(%)",
+                "지역명": "장소"
+            }
+        )
+
+        fig.update_traces(
+            texttemplate="%{text:.1f}%",
+            textposition="outside"
+        )
+
+        st.plotly_chart(
+            fig,
+            use_container_width=True
+        )
+
+
+# =========================================================
+# 탭 4. 전체 데이터
+# =========================================================
+
+with tab4:
+
+    st.subheader("④ 서울 실시간 도시데이터")
+
+    display_columns = [
+        "지역명",
+        "분류",
+        "혼잡도",
+        "인구min",
+        "인구max",
+        "청년비율",
+        "60대이상비율",
+        "비거주자비율",
+        "기준시각"
+    ]
+
+    display_columns = [
+        col for col in display_columns
+        if col in filtered_df.columns
+    ]
+
+    display_df = filtered_df[display_columns].copy()
+
+    display_df = display_df.rename(columns={
+        "지역명": "장소",
+        "분류": "분류",
+        "혼잡도": "혼잡도",
         "인구min": "실시간 인구 최소",
         "인구max": "실시간 인구 최대",
-        "청년 비율": "청년 비율(%)",
-        "60대 이상 비율": "60대 이상 비율(%)",
-        "인구기준시각": "인구 기준 시각"
-    }
-)
+        "청년비율": "청년 비율(%)",
+        "60대이상비율": "60대 이상 비율(%)",
+        "비거주자비율": "비거주자 비율(%)",
+        "기준시각": "기준 시각"
+    })
 
-st.dataframe(
-    display_df,
-    use_container_width=True,
-    hide_index=True
-)
+    st.dataframe(
+        display_df,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    csv_data = display_df.to_csv(
+        index=False,
+        encoding="utf-8-sig"
+    )
+
+    st.download_button(
+        label="📥 데이터 CSV 다운로드",
+        data=csv_data,
+        file_name="seoul_realtime_citydata.csv",
+        mime="text/csv"
+    )
 
 
-# ==================================================
-# 19. 데이터 다운로드
-# ==================================================
+# =========================================================
+# 하단 안내
+# =========================================================
 
 st.divider()
-st.subheader("⑤ 데이터 다운로드")
 
-csv_data = live_df.to_csv(
-    index=False,
-    encoding="utf-8-sig"
-)
-
-st.download_button(
-    label="📥 실시간 데이터 CSV 다운로드",
-    data=csv_data,
-    file_name="seoul_realtime_congestion.csv",
-    mime="text/csv"
+st.caption(
+    "데이터 출처: 서울 열린데이터광장 실시간 도시데이터 API "
+    "| 장소 목록: seoul_area_all.csv "
+    "| 데이터는 API 응답 시점에 따라 달라질 수 있습니다."
 )
 
 st.caption(
-    f"마지막 데이터 조회 완료 시각: {loaded_at} | "
-    f"조회 성공 {success_count}곳 / 실패 {failure_count}곳"
+    "실시간 데이터는 5분간 캐시되며, "
+    "사이드바의 새로고침 버튼으로 다시 조회할 수 있습니다."
 )
